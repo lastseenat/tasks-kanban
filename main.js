@@ -14,6 +14,7 @@ const VIEW_TYPE = "tasks-kanban";
 const BOARD_SELECTOR = ".tasks-kanban-board";
 const LANE_SELECTOR = ".tasks-kanban-lane";
 const CARD_SELECTOR = ".tasks-kanban-card";
+const CARDS_SELECTOR = ".tasks-kanban-lane-cards";
 const DEFAULT_LANE = "À faire";
 const SUBLIST_FOLDER = "Sous-listes";
 const BOARD_MARKER = /^kanban-plugin:\s*(?:board|basic)\s*$/im;
@@ -88,6 +89,10 @@ class TaskKanbanView extends ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.plugin = plugin;
+    // Sans ceci, ItemView vaut navigation = false : Obsidian considere l'onglet
+    // comme un panneau statique (type explorateur de fichiers) et ouvre tout
+    // fichier clique dans un NOUVEL onglet plutot que de reutiliser celui-ci.
+    this.navigation = true;
     this.filePath = "";
     this.file = null;
     this.rendering = false;
@@ -103,6 +108,8 @@ class TaskKanbanView extends ItemView {
     this.sections = [];
     this.identities = new Map();
     this.dropTarget = null;
+    this.laneDrag = null;
+    this.scrollState = null;
   }
 
   getViewType() {
@@ -160,6 +167,7 @@ class TaskKanbanView extends ItemView {
       return;
     }
     this.rendering = true;
+    this.scrollState = this.captureScrollState();
     const renderPath = this.filePath;
     const renderTarget = this.contentEl.createDiv({ cls: "tasks-kanban-render-target" });
     renderTarget.style.display = "none";
@@ -314,11 +322,63 @@ class TaskKanbanView extends ItemView {
     }
   }
 
+  // La vue possede trois zones de defilement independantes : la vue elle-meme,
+  // le tableau (horizontal, entre colonnes) et le contenu de chaque colonne
+  // (les colonnes sont plafonnees en hauteur et defilent separement). Un rendu
+  // reconstruit tout le DOM, donc les trois doivent etre releves puis restaures,
+  // sinon la vue saute a chaque suppression ou deplacement de carte.
+  captureScrollState() {
+    const lanes = new Map();
+    for (const lane of this.contentEl.querySelectorAll(LANE_SELECTOR)) {
+      const key = lane.dataset.laneKey;
+      const cards = lane.querySelector(CARDS_SELECTOR);
+      if (key && cards) lanes.set(key, cards.scrollTop || 0);
+    }
+    const board = this.contentEl.querySelector(BOARD_SELECTOR);
+    return {
+      view: this.contentEl.scrollTop || 0,
+      boardLeft: board?.scrollLeft || 0,
+      lanes,
+    };
+  }
+
+  restoreScrollState(state) {
+    if (!state) return;
+    const setTop = (element, top) => {
+      if (!element || !top) return;
+      element.scrollTop = Math.min(top, Math.max(0, element.scrollHeight - element.clientHeight));
+    };
+
+    const board = this.contentEl.querySelector(BOARD_SELECTOR);
+    if (board && state.boardLeft) {
+      board.scrollLeft = Math.min(
+        state.boardLeft,
+        Math.max(0, board.scrollWidth - board.clientWidth)
+      );
+    }
+    for (const lane of this.contentEl.querySelectorAll(LANE_SELECTOR)) {
+      const key = lane.dataset.laneKey;
+      if (!key || !state.lanes.has(key)) continue;
+      setTop(lane.querySelector(CARDS_SELECTOR), state.lanes.get(key));
+    }
+    setTop(this.contentEl, state.view);
+  }
+
   commitRender(renderTarget) {
     if (!renderTarget || renderTarget.parentElement !== this.contentEl) return;
     const children = Array.from(renderTarget.childNodes);
+    const state = this.scrollState;
     this.contentEl.empty();
     this.contentEl.append(...children);
+    this.restoreScrollState(state);
+    // Deuxieme passe apres le calcul de mise en page : les hauteurs ne sont pas
+    // toujours definitives au moment de l'insertion, ce qui plafonnerait la
+    // restauration a une valeur trop basse.
+    if (state) {
+      window.requestAnimationFrame(() => {
+        if (this.contentEl?.isConnected) this.restoreScrollState(state);
+      });
+    }
   }
 
   renderLane(board, section, sectionIndex, sectionCount, identities) {
@@ -329,8 +389,34 @@ class TaskKanbanView extends ItemView {
     lane.classList.toggle("is-empty", section.cards.length === 0);
 
     const header = lane.createDiv({ cls: "tasks-kanban-lane-header" });
+    header.draggable = true;
+    header.addEventListener("dragstart", (event) => {
+      if (event.target?.closest?.("button, input")) {
+        event.preventDefault();
+        return;
+      }
+      this.laneDrag = { section, element: lane };
+      lane.addClass("is-lane-dragging");
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        try {
+          event.dataTransfer.setData("text/plain", section.title);
+        } catch (_error) {
+          // Chromium peut rejeter setData sur un drag synthétique ; le drag natif fonctionne.
+        }
+      }
+    });
+    header.addEventListener("dragend", () => {
+      this.laneDrag = null;
+      this.clearLaneDropIndicators();
+    });
     const title = header.createDiv({ cls: "tasks-kanban-lane-title" });
-    title.createEl("h3", { text: section.title, attr: { title: section.title } });
+    const headingEl = title.createEl("h3", { text: section.title, attr: { title: section.title } });
+    headingEl.addClass("tasks-kanban-lane-heading");
+    headingEl.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.startLaneTitleEdit(section, title);
+    });
     const meta = title.createDiv({ cls: "tasks-kanban-lane-meta" });
     meta.createEl("span", {
       text: String(section.cards.length),
@@ -407,6 +493,30 @@ class TaskKanbanView extends ItemView {
         sourceView: this,
         section,
       }).open();
+    });
+
+    lane.addEventListener("dragover", (event) => {
+      if (!this.laneDrag || this.laneDrag.element === lane) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      const bounds = lane.getBoundingClientRect();
+      const before = event.clientX < bounds.left + bounds.width / 2;
+      lane.classList.toggle("is-lane-drop-before", before);
+      lane.classList.toggle("is-lane-drop-after", !before);
+    });
+    lane.addEventListener("dragleave", (event) => {
+      if (event.relatedTarget && lane.contains(event.relatedTarget)) return;
+      lane.classList.remove("is-lane-drop-before", "is-lane-drop-after");
+    });
+    lane.addEventListener("drop", (event) => {
+      event.preventDefault();
+      const drag = this.laneDrag;
+      this.laneDrag = null;
+      this.clearLaneDropIndicators();
+      if (!drag || drag.element === lane) return;
+      const bounds = lane.getBoundingClientRect();
+      const before = event.clientX < bounds.left + bounds.width / 2;
+      void this.plugin.moveLaneToPosition(this.filePath, drag.section, section, before);
     });
 
     const cards = lane.createDiv({ cls: "tasks-kanban-lane-cards" });
@@ -502,14 +612,19 @@ class TaskKanbanView extends ItemView {
       },
     });
     setIcon(menuButton, "ellipsis");
-    menuButton.addEventListener("click", (event) => {
-      event.stopPropagation();
+    const showCardMenu = (event) => {
       const menu = new Menu();
       menu.addItem((item) =>
         item
           .setTitle("Modifier le libellé")
           .setIcon("pencil")
           .onClick(() => this.startCardLabelEdit(card, body, identity))
+      );
+      menu.addItem((item) =>
+        item
+          .setTitle("Dupliquer la carte")
+          .setIcon("copy")
+          .onClick(() => void this.plugin.duplicateCard(this.filePath, card))
       );
       menu.addItem((item) =>
         item
@@ -546,6 +661,15 @@ class TaskKanbanView extends ItemView {
           .onClick(() => void this.plugin.deleteCard(this.filePath, card, identity))
       );
       menu.showAtMouseEvent(event);
+    };
+    menuButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      showCardMenu(event);
+    });
+    cardElement.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      showCardMenu(event);
     });
   }
 
@@ -637,6 +761,83 @@ class TaskKanbanView extends ItemView {
     input.select();
   }
 
+  clearLaneDropIndicators() {
+    const root = this.contentEl;
+    if (!root?.querySelectorAll) return;
+    root.querySelectorAll(".tasks-kanban-lane").forEach((element) => {
+      element.classList.remove("is-lane-drop-before", "is-lane-drop-after", "is-lane-dragging");
+    });
+  }
+
+  startLaneTitleEdit(section, titleEl) {
+    if (!titleEl?.isConnected || titleEl.querySelector("input")) return;
+    const header = titleEl.closest(".tasks-kanban-lane-header");
+    if (header) header.draggable = false;
+    const headingEl = titleEl.querySelector("h3");
+    const original = section.title;
+    const input = titleEl.createEl("input", {
+      cls: "tasks-kanban-lane-title-input",
+      attr: {
+        type: "text",
+        "aria-label": "Renommer la colonne",
+        autocomplete: "off",
+      },
+    });
+    input.spellcheck = false;
+    input.value = original;
+    if (headingEl) headingEl.style.display = "none";
+    for (const eventName of ["click", "pointerdown", "mousedown", "touchstart"]) {
+      input.addEventListener(eventName, (event) => event.stopPropagation());
+    }
+    input.addEventListener("selectstart", (event) => event.stopPropagation());
+
+    let finished = false;
+    const restore = () => {
+      if (!titleEl.isConnected) return;
+      input.remove();
+      if (headingEl) headingEl.style.display = "";
+      if (header?.isConnected) header.draggable = true;
+    };
+    const cancel = () => {
+      if (finished) return;
+      finished = true;
+      restore();
+    };
+    const commit = async () => {
+      if (finished) return;
+      const title = input.value.replace(/[\r\n]+/g, " ").replace(/^#+\s*/, "").trim();
+      if (!title || title === original) {
+        finished = true;
+        restore();
+        return;
+      }
+      finished = true;
+      input.disabled = true;
+      const renamed = await this.plugin.renameLane(this.filePath, section, title);
+      if (renamed) {
+        restore();
+        return;
+      }
+      if (!titleEl.isConnected) return;
+      finished = false;
+      input.disabled = false;
+      input.focus();
+      input.select();
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void commit();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        cancel();
+      }
+    });
+    input.addEventListener("blur", () => void commit());
+    input.focus();
+    input.select();
+  }
+
   setupDropZone(cards, section) {
     cards.addEventListener("dragover", (event) => {
       if (!this.plugin.dragState) return;
@@ -687,16 +888,22 @@ class TaskKanbanView extends ItemView {
   }
 
   getDropPlacement(event, cards) {
-    const candidate = event.target?.closest?.(CARD_SELECTOR);
-    const isSelf = candidate === this.plugin.dragState?.element;
-    const element = candidate && cards.contains(candidate) && !isSelf
-      ? candidate
-      : null;
-    if (!element) return { element: null, before: false, isSelf };
-    const bounds = element.getBoundingClientRect();
+    const draggedElement = this.plugin.dragState?.element;
+    const cardElements = Array.from(cards.querySelectorAll(CARD_SELECTOR))
+      .filter((element) => element !== draggedElement);
+    if (cardElements.length === 0) return { element: null, before: false, isSelf: false };
+
+    for (const element of cardElements) {
+      const bounds = element.getBoundingClientRect();
+      if (event.clientY < bounds.top + bounds.height / 2) {
+        return { element, before: true, isSelf: false };
+      }
+    }
+
     return {
-      element,
-      before: event.clientY < bounds.top + bounds.height / 2,
+      element: cardElements[cardElements.length - 1],
+      before: false,
+      isSelf: false,
     };
   }
 
@@ -752,6 +959,10 @@ class TaskKanbanView extends ItemView {
     const currentItem = bar.createDiv({ cls: "tasks-kanban-sleep-item" });
     currentItem.createEl("span", { text: "Heure actuelle" });
     const currentValue = currentItem.createEl("strong", { cls: "tasks-kanban-sleep-current" });
+    const forcedWarning = currentItem.createEl("span", {
+      cls: "tasks-kanban-forced-warning",
+      attr: { role: "status" },
+    });
 
     const durationItem = bar.createDiv({ cls: "tasks-kanban-sleep-item" });
     durationItem.createEl("span", { text: "Sommeil prévu" });
@@ -807,6 +1018,7 @@ class TaskKanbanView extends ItemView {
       bedtimeValue,
       todoFinishValue,
       allFinishValue,
+      forcedWarning,
       editingDuration: false,
       editingWake: false,
     };
@@ -877,6 +1089,18 @@ class TaskKanbanView extends ItemView {
         ? "warning"
         : "danger";
     controls.currentValue.setText(this.plugin.formatClock(now));
+    const forcedWarnings = this.plugin.getForcedStartWarnings(this, now);
+    const hasForcedWarnings = forcedWarnings.length > 0;
+    controls.forcedWarning.setText(
+      hasForcedWarnings ? "⚠" : ""
+    );
+    controls.forcedWarning.setAttribute(
+      "aria-label",
+      hasForcedWarnings
+        ? `${forcedWarnings.length} tâche${forcedWarnings.length > 1 ? "s" : ""} en retard`
+        : ""
+    );
+    controls.forcedWarning.classList.toggle("is-visible", hasForcedWarnings);
     if (!controls.editingDuration) {
       controls.durationInput.value = this.plugin.formatSleepDuration(settings.durationMinutes);
     }
@@ -1464,12 +1688,12 @@ module.exports = class TasksKanbanPlugin extends Plugin {
 
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
-        void this.autoOpenBoardFile(file);
+        void this.autoOpenBoardFile(file, this.app.workspace.activeLeaf);
       })
     );
     this.registerEvent(
       this.app.workspace.on("active-leaf-change", (leaf) => {
-        void this.autoOpenBoardFile(leaf?.view?.file);
+        void this.autoOpenBoardFile(leaf?.view?.file, leaf);
       })
     );
     this.registerEvent(
@@ -1477,6 +1701,17 @@ module.exports = class TasksKanbanPlugin extends Plugin {
         void this.autoOpenActiveBoard();
       })
     );
+
+    this.addCommand({
+      id: "close-duplicate-boards",
+      name: "Fermer les onglets Kanban en double",
+      callback: () => {
+        const closed = this.closeDuplicateBoardLeaves();
+        new Notice(closed > 0
+          ? `${closed} onglet(s) en double ferme(s).`
+          : "Aucun onglet en double.");
+      },
+    });
 
     this.addCommand({
       id: "open-active-file",
@@ -1596,43 +1831,94 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     });
   }
 
-  async autoOpenBoardFile(file) {
+  // Chemin affiche par une feuille, lisible meme quand la vue est differee
+  // (Obsidian 1.7+ ne construit pas la vue des onglets en arriere-plan).
+  leafFilePath(leaf) {
+    const state = leaf?.getViewState?.()?.state || {};
+    return normalizePath(state.filePath || state.file || leaf?.view?.filePath || "");
+  }
+
+  findBoardLeaf(path) {
+    const target = normalizePath(path || "");
+    if (!target) return null;
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      if (this.leafFilePath(leaf) === target) return leaf;
+    }
+    return null;
+  }
+
+  // Declenche par file-open et active-leaf-change, soit deux fois par clic.
+  // Ne cree jamais de feuille : l'intercepteur setViewState a normalement deja
+  // converti la feuille sur place, et on se contente de rattraper les cas ou il
+  // n'a pas pu (note ouverte avant le chargement du plugin, par exemple).
+  async autoOpenBoardFile(file, leaf = null) {
     if (!(file instanceof TFile) || file.extension !== "md") return;
+    const target = leaf || this.app.workspace.activeLeaf;
+    if (!target) return;
+
+    const state = target.getViewState?.();
+    if (!state || state.type === VIEW_TYPE) return;
+    if (state.type !== "markdown" && state.type !== "kanban") return;
+
     const token = ++this.autoOpenToken;
     const content = await this.readFile(file);
     if (token !== this.autoOpenToken || !this.isBoardContent(content)) return;
 
-    const activeLeaf = this.app.workspace.activeLeaf;
-    const activeView = activeLeaf?.view;
-    if (activeView?.getViewType?.() === VIEW_TYPE && activeView.filePath === file.path) return;
+    // La feuille a pu changer pendant la lecture : on revalide avant d'ecrire.
+    const currentState = target.getViewState?.();
+    if (currentState?.type === VIEW_TYPE) return;
+    if (this.leafFilePath(target) !== file.path) return;
 
-    const activeFile = this.app.workspace.getActiveFile();
-    if (activeFile && activeFile.path !== file.path) return;
-    await this.openBoard(file.path);
+    await target.setViewState({
+      type: VIEW_TYPE,
+      state: { file: file.path, filePath: file.path },
+      active: true,
+    });
   }
 
+  // Utilise uniquement par les actions explicites (ruban, palette, menu
+  // contextuel, ouverture d'une sous-liste).
   async openBoard(path) {
     const file = this.getMarkdownFile(path);
     if (!file) {
       new Notice("La note sélectionnée n’est pas disponible.");
       return;
     }
-    const existingLeaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
-    if (existingLeaf?.view?.getViewType?.() === VIEW_TYPE) {
-      if (existingLeaf.view.filePath !== file.path) {
-        await existingLeaf.view.setState({ file: file.path, filePath: file.path });
-      }
-      this.app.workspace.revealLeaf(existingLeaf);
+
+    const existing = this.findBoardLeaf(file.path);
+    if (existing) {
+      this.app.workspace.revealLeaf(existing);
       return;
     }
 
-    const leaf = this.app.workspace.getLeaf("tab");
+    // Si la feuille active affiche deja cette note (en Markdown), on la convertit
+    // sur place ; sinon on prend la feuille active courante. Dans les deux cas,
+    // aucun nouvel onglet n'est cree.
+    const activeLeaf = this.app.workspace.activeLeaf;
+    const reuseActive = activeLeaf
+      && activeLeaf.getRoot?.() === this.app.workspace.rootSplit
+      && this.leafFilePath(activeLeaf) === file.path;
+    const leaf = reuseActive ? activeLeaf : this.app.workspace.getLeaf(false);
     await leaf.setViewState({
       type: VIEW_TYPE,
       state: { file: file.path, filePath: file.path },
       active: true,
     });
     this.app.workspace.revealLeaf(leaf);
+  }
+
+  // Ferme les onglets Kanban qui affichent une note deja ouverte ailleurs.
+  closeDuplicateBoardLeaves() {
+    const seen = new Set();
+    const duplicates = [];
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      const path = this.leafFilePath(leaf);
+      if (!path) continue;
+      if (seen.has(path)) duplicates.push(leaf);
+      else seen.add(path);
+    }
+    for (const leaf of duplicates) leaf.detach();
+    return duplicates.length;
   }
 
   getMarkdownFile(path) {
@@ -1772,7 +2058,6 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     }
     if (!timer.running && timer.elapsedMs === 0 && timer.durationMs !== normalizedDuration) {
       timer.durationMs = normalizedDuration;
-      timer.resetDurationMs = normalizedDuration;
       this.queueSave();
     }
     return timer;
@@ -1953,6 +2238,24 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       cls: "tasks-kanban-timer-toggle tasks-kanban-icon-button clickable-icon",
       attr: { type: "button", "aria-label": "Démarrer le minuteur" },
     });
+    const reset = row.createEl("button", {
+      cls: "tasks-kanban-timer-reset tasks-kanban-icon-button clickable-icon",
+      attr: {
+        type: "button",
+        "aria-label": "Réinitialiser le minuteur",
+        title: "Réinitialiser le minuteur",
+      },
+    });
+    setIcon(reset, "rotate-ccw");
+    const forced = row.createEl("button", {
+      cls: "tasks-kanban-timer-forced tasks-kanban-icon-button clickable-icon",
+      attr: {
+        type: "button",
+        "aria-label": "Fixer l’heure de début",
+        title: "Fixer l’heure de début",
+      },
+    });
+    setIcon(forced, "alarm-clock");
     const display = row.createEl("input", {
       cls: "tasks-kanban-timer-display",
       attr: {
@@ -1966,16 +2269,21 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     const control = {
       row,
       toggle,
+      reset,
       display,
+      forced,
+      forcedWarning: null,
       editing: false,
       view,
       details: {
         boardPath,
         card,
+        section: details.section,
         identity,
         sectionTitle: details.section?.title || "",
       },
     };
+    control.forcedWarning = cardElement.createDiv({ cls: "tasks-kanban-timer-warning" });
     view.timerControls.set(identity.key, control);
     for (const eventName of ["pointerdown", "mousedown", "touchstart", "click"]) {
       row.addEventListener(eventName, (event) => event.stopPropagation());
@@ -1983,6 +2291,16 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     toggle.addEventListener("click", (event) => {
       event.preventDefault();
       void this.toggleTimer(control);
+    });
+    reset.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void this.resetTimer(control);
+    });
+    forced.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void this.toggleForcedStart(control);
     });
     display.addEventListener("focus", () => {
       if (display.readOnly) return;
@@ -2051,6 +2369,12 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     control.toggle.setAttribute("aria-label", label);
     control.toggle.setAttribute("title", label);
     control.toggle.setAttribute("aria-pressed", String(running));
+    const resetLabel = sublistPath
+      ? "Réinitialiser les minuteurs de la liste liée"
+      : "Réinitialiser le minuteur";
+    control.reset.disabled = loading;
+    control.reset.setAttribute("aria-label", resetLabel);
+    control.reset.setAttribute("title", resetLabel);
     control.display.readOnly = Boolean(sublistPath);
     control.display.setAttribute(
       "aria-label",
@@ -2072,6 +2396,7 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     control.row.classList.toggle("is-running", running);
     control.row.classList.toggle("is-linked", Boolean(sublistPath));
     control.row.classList.toggle("is-finished", !loading && remainingMs <= 0);
+    this.updateForcedStartControl(control);
   }
 
   async editTimerDuration(control, value) {
@@ -2095,6 +2420,68 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     await this.writeRemainingTimeToTask(ref, durationMs);
     this.queueSave(true);
     for (const view of this.views) view.updateTimerControls();
+  }
+
+  parseClockMinutes(value) {
+    const match = String(value || "").trim().match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+    return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+  }
+
+  getForcedStartInfo(view, section, card, identity, now = new Date()) {
+    const forcedMinutes = this.parseClockMinutes(this.data.forcedStarts[identity?.key]);
+    if (forcedMinutes === null || !section || !card || !identity) return null;
+    if (this.isDoneLane(section.title)) return null;
+
+    let precedingMs = 0;
+    for (const candidate of section.cards) {
+      if (candidate.lineIndex === card.lineIndex) break;
+      const candidateIdentity = view.identities.get(candidate.lineIndex);
+      precedingMs += this.calculateRemainingForCard(candidate, candidateIdentity, now.getTime());
+    }
+
+    const estimated = new Date(now.getTime() + precedingMs);
+    const scheduled = new Date(now);
+    scheduled.setHours(Math.floor(forcedMinutes / 60), forcedMinutes % 60, 0, 0);
+    return {
+      forced: this.formatClock(scheduled),
+      estimated: this.formatClock(estimated),
+      late: estimated.getTime() > scheduled.getTime(),
+    };
+  }
+
+  getForcedStartWarnings(view, now = new Date()) {
+    const warnings = [];
+    for (const section of view.sections || []) {
+      for (const card of section.cards) {
+        const identity = view.identities.get(card.lineIndex);
+        const info = this.getForcedStartInfo(view, section, card, identity, now);
+        if (info?.late) warnings.push({ card, section, identity, ...info });
+      }
+    }
+    return warnings;
+  }
+
+  updateForcedStartControl(control) {
+    const { card, identity, section } = control.details;
+    const info = this.getForcedStartInfo(control.view, section, card, identity);
+    const hasForcedStart = Boolean(info);
+    control.forced.classList.toggle("has-forced-start", hasForcedStart);
+    control.forced.setAttribute(
+      "title",
+      hasForcedStart ? `Début prévu à ${info.forced} — modifier` : "Fixer l’heure de début"
+    );
+    control.forced.setAttribute(
+      "aria-label",
+      hasForcedStart ? `Modifier l’heure de début prévue à ${info.forced}` : "Fixer l’heure de début"
+    );
+    if (!control.forcedWarning) return;
+    control.forcedWarning.setText(
+      hasForcedStart
+        ? `${info.late ? "⚠ " : ""}${info.forced} · estimée ${info.estimated}`
+        : ""
+    );
+    control.forcedWarning.classList.toggle("is-visible", hasForcedStart);
+    control.forcedWarning.classList.toggle("is-late", Boolean(info?.late));
   }
 
   async toggleForcedStart(control) {
@@ -2163,7 +2550,6 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       await this.pauseTimerRef(ref);
     } else {
       await this.pauseOtherTimersInBoard(ref.boardPath, ref.key);
-      ref.timer.resetDurationMs = ref.timer.durationMs;
       ref.timer.elapsedMs = 0;
       ref.timer.startedAt = Date.now();
       ref.timer.running = true;
@@ -2185,7 +2571,6 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       }
       await this.syncParentCardDurations(sublistPath);
     } else {
-      for (const ref of aggregate.refs) ref.timer.resetDurationMs = ref.timer.durationMs;
       const next = aggregate.refs.find(
         (ref) => ref.timer.durationMs - this.currentElapsed(ref.timer) > 0
       ) || aggregate.refs[0];
@@ -2223,6 +2608,13 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       await this.writeRemainingTimeToTask(ref, checkpointMs);
     } else {
       timer.elapsedMs = elapsed;
+      // Après un dépassement, la réinitialisation vise le palier prévu
+      // suivant : 10 min prévues et 15 min écoulées redonnent 20 min. Le
+      // dépassement visible reste, lui, la valeur réellement ajoutée.
+      const baseDurationMs = Math.max(SECOND, originalDuration);
+      if (elapsed > originalDuration) {
+        timer.resetDurationMs = Math.ceil(elapsed / baseDurationMs) * baseDurationMs;
+      }
     }
     this.queueSave(true);
     if (!options.skipParentSync && this.isSublistBoard(ref.boardPath)) {
@@ -2260,6 +2652,11 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       ref.timer.running = false;
       ref.timer.resetDurationMs = restored;
       await this.writeRemainingTimeToTask(ref, restored);
+      // La vue conserve encore la carte lue avant sa mise à jour dans le
+      // Markdown. On aligne cette valeur pour que getTimer ne la remplace pas
+      // aussitôt par l’ancienne durée.
+      identity.durationMs = restored;
+      if (control.details.card) control.details.card.durationMs = restored;
       if (this.isSublistBoard(ref.boardPath)) await this.syncParentCardDurations(ref.boardPath);
     }
     this.queueSave(true);
@@ -2267,6 +2664,18 @@ module.exports = class TasksKanbanPlugin extends Plugin {
   }
 
   async writeRemainingTimeToTask(ref, remainingMs) {
+    // Aligner toutes les vues avant l'écriture : leurs rafraîchissements peuvent
+    // relire le minuteur pendant que la modification du fichier est en cours.
+    for (const view of this.views) {
+      for (const control of view.timerControls?.values() || []) {
+        if (control.details.identity.key !== ref.key) continue;
+        control.details.identity.durationMs = remainingMs;
+        if (control.details.card) control.details.card.durationMs = remainingMs;
+      }
+    }
+    for (const task of this.boardTasks.get(ref.boardPath) || []) {
+      if (task.key === ref.key) task.durationMs = remainingMs;
+    }
     const file = this.getMarkdownFile(ref?.boardPath);
     if (!file || !ref?.stableText) return false;
     const targetOccurrence = Number(ref.occurrence) || 1;
@@ -2378,6 +2787,58 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     return true;
   }
 
+  async duplicateCard(path, card) {
+    const file = this.getMarkdownFile(path);
+    if (!file || !card) return false;
+
+    let changed = false;
+    let duplicatedIdentity = null;
+    await this.processFile(file, (content) => {
+      const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
+      const lines = content.split(/\r?\n/);
+      const sourceIndex = this.locateCardLine(content, card);
+      if (sourceIndex < 0 || !parseCardLine(lines[sourceIndex], sourceIndex)) return content;
+      duplicatedIdentity = this.parseBoardTasks(content, path)
+        .find((task) => task.lineIndex === sourceIndex) || null;
+      lines.splice(sourceIndex + 1, 0, lines[sourceIndex]);
+      changed = true;
+      return lines.join(lineEnding);
+    });
+
+    if (!changed) {
+      new Notice("La carte n’est plus disponible.");
+      return false;
+    }
+    this.migrateDuplicateCardState(path, duplicatedIdentity);
+    this.boardTasks.delete(path);
+    this.refreshViews(path);
+    new Notice("Carte dupliquée.");
+    return true;
+  }
+
+  migrateDuplicateCardState(path, identity) {
+    const stableText = identity?.stableText;
+    const occurrence = Number(identity?.occurrence);
+    if (!path || !stableText || !Number.isInteger(occurrence) || occurrence < 1) return;
+
+    const prefix = `${path}::${stableText}::`;
+    let changed = false;
+    for (const store of [this.data.timers, this.data.forcedStarts]) {
+      if (!store || typeof store !== "object") continue;
+      const keysToShift = Object.keys(store)
+        .map((key) => ({ key, occurrence: Number(key.slice(prefix.length)) }))
+        .filter((entry) => entry.key.startsWith(prefix) && Number.isInteger(entry.occurrence) && entry.occurrence > occurrence)
+        .sort((left, right) => right.occurrence - left.occurrence);
+      for (const entry of keysToShift) {
+        const nextKey = `${prefix}${entry.occurrence + 1}`;
+        store[nextKey] = store[entry.key];
+        delete store[entry.key];
+        changed = true;
+      }
+    }
+    if (changed) this.queueSave();
+  }
+
   isBoardContent(content) {
     return BOARD_MARKER.test(content) || STANDALONE_MARKER.test(content) || SETTINGS_MARKER.test(content);
   }
@@ -2393,7 +2854,10 @@ module.exports = class TasksKanbanPlugin extends Plugin {
 
     return headings.map((heading, index) => {
       const nextHeading = headings[index + 1]?.start ?? lines.length;
-      const end = Math.min(nextHeading, settingsStart >= 0 ? settingsStart : lines.length);
+      // Le bloc %% kanban:settings %% ne borne que la colonne qui le contient :
+      // une colonne placée après ce bloc conserve sa propre étendue.
+      const settingsInside = settingsStart > heading.start && settingsStart < nextHeading;
+      const end = Math.max(heading.start + 1, settingsInside ? settingsStart : nextHeading);
       const occurrence = headings
         .slice(0, index + 1)
         .filter((candidate) => canonical(candidate.title) === canonical(heading.title)).length;
@@ -2791,6 +3255,28 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     return boards.sort((a, b) => a.path.localeCompare(b.path, "fr"));
   }
 
+  settingsBlockStart(lines) {
+    return lines.findIndex((line) => /^%%\s*kanban:settings\s*$/.test(line));
+  }
+
+  // Le plugin Kanban officiel garde le bloc %% kanban:settings %% en fin de note.
+  // Une colonne ajoutee apres ce bloc est ignoree par les deux plugins, donc on
+  // insere toujours les nouvelles colonnes juste avant lui.
+  insertLaneBlock(content, block, lineEnding = "\n") {
+    const raw = String(content || "");
+    const lines = raw.split(/\r?\n/);
+    const settingsStart = this.settingsBlockStart(lines);
+    if (settingsStart < 0) {
+      const body = raw.replace(/\s+$/, "");
+      const prefix = body ? `${body}${lineEnding}${lineEnding}` : "";
+      return `${prefix}${block.join(lineEnding).replace(/\s+$/, "")}${lineEnding}`;
+    }
+    let insertAt = settingsStart;
+    while (insertAt > 0 && lines[insertAt - 1].trim() === "") insertAt -= 1;
+    lines.splice(insertAt, 0, "", ...block);
+    return lines.join(lineEnding);
+  }
+
   getAvailableLaneTitle(content, preferred) {
     const titles = new Set(this.parseBoard(content).map((section) => canonical(section.title)));
     if (!titles.has(canonical(preferred))) return preferred;
@@ -3034,7 +3520,10 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       const destination = this.parseBoard(content).find(
         (candidate) => canonical(candidate.title) === canonical(targetLane)
       );
-      if (!destination) return content;
+      if (!destination) {
+        inserted = true;
+        return this.insertLaneBlock(content, [`## ${targetLane}`, "", ...block.slice(1)], lineEnding);
+      }
       let insertAt = destination.end;
       while (insertAt > destination.start + 1 && lines[insertAt - 1].trim() === "") insertAt -= 1;
       lines.splice(insertAt, 0, ...block.slice(1));
@@ -3126,9 +3615,8 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       const sections = this.parseBoard(content);
       if (sections.some((section) => canonical(section.title) === canonical(laneTitle))) return content;
       const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
-      const body = content.replace(/\s+$/, "");
       added = true;
-      return `${body}${body ? `${lineEnding}${lineEnding}` : ""}## ${laneTitle}${lineEnding}`;
+      return this.insertLaneBlock(content, [`## ${laneTitle}`, ""], lineEnding);
     });
     if (!added) {
       new Notice("Une colonne porte déjà ce nom.");
@@ -3137,6 +3625,90 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     this.boardTasks.delete(path);
     this.refreshViews(path);
     new Notice(`Colonne « ${laneTitle} » ajoutée.`);
+    return true;
+  }
+
+  async renameLane(path, section, newTitle) {
+    const laneTitle = String(newTitle || "").replace(/[\r\n]+/g, " ").replace(/^#+\s*/, "").trim();
+    if (!laneTitle) {
+      new Notice("Indiquez un nom de colonne.");
+      return false;
+    }
+    if (canonical(laneTitle) === canonical(section.title)) return true;
+    const file = this.getMarkdownFile(path);
+    if (!file) {
+      new Notice("Le tableau n’est plus disponible.");
+      return false;
+    }
+    let renamed = false;
+    await this.processFile(file, (content) => {
+      const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
+      const sections = this.parseBoard(content);
+      const current = sections.find((candidate) => candidate.key === section.key);
+      if (!current) return content;
+      if (sections.some((candidate) =>
+        candidate.key !== section.key && canonical(candidate.title) === canonical(laneTitle)
+      )) return content;
+      const lines = content.split(/\r?\n/);
+      lines[current.start] = `## ${laneTitle}`;
+      renamed = true;
+      return lines.join(lineEnding);
+    });
+    if (!renamed) {
+      new Notice("Une colonne porte déjà ce nom, ou la colonne n’existe plus.");
+      return false;
+    }
+    const hiddenState = this.data.hiddenLanes[path];
+    if (hiddenState && Object.prototype.hasOwnProperty.call(hiddenState, section.key)) {
+      const occurrence = section.key.split("::").pop();
+      hiddenState[`${canonical(laneTitle)}::${occurrence}`] = hiddenState[section.key];
+      delete hiddenState[section.key];
+      this.queueSave(true);
+    }
+    this.boardTasks.delete(path);
+    this.refreshViews(path);
+    new Notice(`Colonne renommée en « ${laneTitle} ».`);
+    return true;
+  }
+
+  async moveLaneToPosition(path, section, targetSection, before) {
+    const file = this.getMarkdownFile(path);
+    if (!file) {
+      new Notice("Le tableau n’est plus disponible.");
+      return false;
+    }
+    let moved = false;
+    await this.processFile(file, (content) => {
+      const lineEnding = content.includes("\r\n") ? "\r\n" : "\n";
+      const sections = this.parseBoard(content);
+      const sourceIndex = sections.findIndex((candidate) => candidate.key === section.key);
+      const targetIndex = sections.findIndex((candidate) => candidate.key === targetSection.key);
+      if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return content;
+      const order = sections.map((_candidate, index) => index).filter((index) => index !== sourceIndex);
+      let position = order.indexOf(targetIndex);
+      if (!before) position += 1;
+      order.splice(position, 0, sourceIndex);
+      if (order.every((index, position_) => index === position_)) return content;
+      const lines = content.split(/\r?\n/);
+      const settingsStart = this.settingsBlockStart(lines);
+      const clampEnd = (candidate) =>
+        settingsStart > candidate.start && settingsStart < candidate.end
+          ? settingsStart
+          : candidate.end;
+      const firstStart = sections[0].start;
+      const lastEnd = clampEnd(sections[sections.length - 1]);
+      const head = lines.slice(0, firstStart);
+      const tail = lines.slice(lastEnd);
+      const blocks = sections.map((candidate) => lines.slice(candidate.start, clampEnd(candidate)));
+      const rebuilt = [...head];
+      for (const index of order) rebuilt.push(...blocks[index]);
+      rebuilt.push(...tail);
+      moved = true;
+      return rebuilt.join(lineEnding);
+    });
+    if (!moved) return false;
+    this.boardTasks.delete(path);
+    this.refreshViews(path);
     return true;
   }
 

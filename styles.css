@@ -130,6 +130,18 @@
   color: var(--text-normal);
 }
 
+.tasks-kanban-forced-warning {
+  color: #ff0000 !important;
+  display: none;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tasks-kanban-forced-warning.is-visible {
+  display: inline-flex;
+}
+
 .tasks-kanban-sleep-time.is-safe {
   color: var(--color-green, #5fbd75);
 }
@@ -246,6 +258,8 @@
   background: var(--background-primary-alt);
   border-bottom: 1px solid var(--background-modifier-border);
   display: flex;
+  /* Reserve both header rows when a long lane makes the cards scroll. */
+  flex-shrink: 0;
   flex-wrap: wrap;
   gap: 0.45rem;
   justify-content: space-between;
@@ -328,6 +342,52 @@
 .tasks-kanban-icon-button:hover {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
+}
+
+.tasks-kanban-icon-button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.tasks-kanban-icon-button:disabled:hover {
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.tasks-kanban-lane-header {
+  cursor: grab;
+}
+
+.tasks-kanban-lane-heading {
+  cursor: text;
+}
+
+.tasks-kanban-lane.is-lane-dragging {
+  opacity: 0.45;
+}
+
+.tasks-kanban-lane.is-lane-drop-before {
+  box-shadow: -3px 0 0 0 var(--interactive-accent);
+}
+
+.tasks-kanban-lane.is-lane-drop-after {
+  box-shadow: 3px 0 0 0 var(--interactive-accent);
+}
+
+.tasks-kanban-lane-title-input {
+  width: 100%;
+  font-size: 1em;
+  font-weight: 600;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  border: 1px solid var(--interactive-accent);
+  border-radius: var(--radius-s);
+  padding: 0.15rem 0.35rem;
+}
+
+.tasks-kanban-lane-title-input:focus {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--background-modifier-border-focus);
 }
 
 .tasks-kanban-lane-delete:hover {
@@ -445,6 +505,7 @@
 .tasks-kanban-timer {
   align-items: center;
   display: flex;
+  flex-wrap: nowrap;
   gap: 0.15rem;
   grid-column: 1 / -1;
   grid-row: 2;
@@ -463,6 +524,15 @@
   flex: 0 0 auto;
 }
 
+.tasks-kanban-timer-forced {
+  color: var(--text-muted);
+  flex: 0 0 auto;
+}
+
+.tasks-kanban-timer-forced.has-forced-start {
+  color: var(--text-accent);
+}
+
 .tasks-kanban-timer.is-running .tasks-kanban-timer-toggle {
   color: var(--interactive-accent);
 }
@@ -475,12 +545,12 @@
   color: var(--text-muted);
   font-family: var(--font-monospace);
   font-size: 0.72rem;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   padding: 0.08rem 0.25rem;
   text-align: left;
   white-space: nowrap;
-  width: 100%;
+  width: auto;
 }
 
 .tasks-kanban-timer-display:focus,
@@ -504,8 +574,27 @@
   white-space: nowrap;
 }
 
-.tasks-kanban-timer-forced.has-forced-start {
-  color: var(--text-accent);
+.tasks-kanban-timer-warning {
+  color: var(--text-muted);
+  display: none;
+  grid-column: 1 / -1;
+  grid-row: 3;
+  font-size: 0.66rem;
+  line-height: 1.2;
+  min-width: 0;
+  overflow: hidden;
+  padding-left: 0.15rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tasks-kanban-timer-warning.is-visible {
+  display: block;
+}
+
+.tasks-kanban-timer-warning.is-late {
+  color: var(--text-error);
+  font-weight: 600;
 }
 
 .tasks-kanban-timer-forced-input {
