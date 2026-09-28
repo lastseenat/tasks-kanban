@@ -282,6 +282,21 @@ class TaskKanbanView extends ItemView {
         event.stopPropagation();
         new MoveBoardModal(this.app, this.plugin, { sourceView: this }).open();
       });
+      if (this.plugin.isNoDurationBoard(renderPath)) {
+        const uncheckAll = boardActions.createEl("button", {
+          cls: "tasks-kanban-icon-button clickable-icon",
+          attr: {
+            type: "button",
+            "aria-label": "Décocher toutes les cases",
+            title: "Décocher toutes les cases",
+          },
+        });
+        setIcon(uncheckAll, "list-restart");
+        uncheckAll.addEventListener("click", (event) => {
+          event.stopPropagation();
+          void this.plugin.uncheckAllCards(renderPath);
+        });
+      }
       this.renderSleepControls(renderTarget);
 
       if (sections.length === 0) {
@@ -2019,12 +2034,14 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     const baseKey = `${boardPath}::${stableText}`;
     const occurrence = (occurrences.get(baseKey) || 0) + 1;
     occurrences.set(baseKey, occurrence);
+    const linkedPath = this.getLinkedBoardPath(card?.rawBody || card?.title || "", boardPath);
     return {
       key: `${baseKey}::${occurrence}`,
       stableText,
       occurrence,
       durationMs: Number.isFinite(Number(card?.durationMs)) ? Number(card.durationMs) : 0,
-      sublistPath: this.getLinkedBoardPath(card?.rawBody || card?.title || "", boardPath),
+      // Une liste sans durée ne pilote pas la carte parente, qui garde sa propre durée.
+      sublistPath: this.isNoDurationBoard(linkedPath) ? "" : linkedPath,
     };
   }
 
@@ -2161,6 +2178,18 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     return result;
   }
 
+  isNoDurationBoard(path) {
+    if (!path) return false;
+    const file = this.getMarkdownFile(path);
+    const frontmatter = file && this.app.metadataCache?.getFileCache?.(file)?.frontmatter;
+    const marker = frontmatter?.["tasks-kanban-sans-duree"];
+    return marker === true || String(marker || "").toLowerCase() === "true";
+  }
+
+  hasNoDuration(boardPath, identity) {
+    return this.isNoDurationBoard(boardPath);
+  }
+
   calculateRemainingForCard(card, identity, now = Date.now()) {
     if (!card || card.checked || !identity || this.isDoneLane(identity.sectionTitle)) return 0;
     if (identity.sublistPath) {
@@ -2174,6 +2203,7 @@ module.exports = class TasksKanbanPlugin extends Plugin {
   }
 
   calculateSectionRemaining(boardPath, section, identities, now = Date.now()) {
+    if (this.isNoDurationBoard(boardPath)) return 0;
     let total = 0;
     for (const card of section.cards) {
       const identity = identities.get(card.lineIndex);
@@ -2186,6 +2216,9 @@ module.exports = class TasksKanbanPlugin extends Plugin {
 
   calculateBoardAggregate(boardPath, now = Date.now(), visited = new Set(), includeCompleted = false) {
     if (!boardPath || visited.has(boardPath)) return null;
+    if (this.isNoDurationBoard(boardPath)) {
+      return { differenceMs: 0, signedDifferenceMs: 0, running: false, refs: [] };
+    }
     const tasks = this.boardTasks.get(boardPath);
     if (!tasks) {
       void this.ensureBoardTasks(boardPath);
@@ -2233,6 +2266,7 @@ module.exports = class TasksKanbanPlugin extends Plugin {
 
   renderTimerControls(cardElement, details) {
     const { view, boardPath, card, identity } = details;
+    if (this.hasNoDuration(boardPath, identity)) return null;
     const row = cardElement.createDiv({ cls: "tasks-kanban-timer" });
     const toggle = row.createEl("button", {
       cls: "tasks-kanban-timer-toggle tasks-kanban-icon-button clickable-icon",
@@ -2715,6 +2749,7 @@ module.exports = class TasksKanbanPlugin extends Plugin {
   }
 
   async syncParentCardDurations(sublistPath) {
+    if (this.isNoDurationBoard(sublistPath)) return;
     await this.ensureBoardTasks(sublistPath);
     const aggregate = this.calculateBoardAggregate(sublistPath);
     if (!aggregate) return;
@@ -3014,6 +3049,26 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       delete this.data.forcedStarts[oldKey];
     }
     if (hasTimer || hasForcedStart) this.queueSave();
+  }
+
+  async uncheckAllCards(path) {
+    const file = this.getMarkdownFile(path);
+    if (!file) return;
+    let count = 0;
+    await this.processFile(file, (content) => {
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const next = lines[i].replace(/^(\s*-\s+\[)[^ \]](\]\s+)/, "$1 $2");
+        if (next !== lines[i]) {
+          lines[i] = next;
+          count++;
+        }
+      }
+      if (!count) return content;
+      return lines.join(content.includes("\r\n") ? "\r\n" : "\n");
+    });
+    if (count) this.refreshViews(path);
+    new Notice(count ? `${count} case${count > 1 ? "s" : ""} décochée${count > 1 ? "s" : ""}` : "Aucune case à décocher");
   }
 
   async updateCardCheck(path, card, checked) {

@@ -1,7 +1,7 @@
 {
   "id": "tasks-kanban",
   "name": "Tâches Kanban",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "minAppVersion": "1.4.0",
   "description": "Vue Kanban autonome pour les notes de tâches Markdown.",
   "author": "LiNkE",
