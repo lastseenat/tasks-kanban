@@ -1,0 +1,6 @@
+data.json
+data*.json
+*.bak
+*.bak-*
+*.bak*
+main.js.before-*
