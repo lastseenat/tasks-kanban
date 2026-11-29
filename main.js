@@ -3091,9 +3091,24 @@ module.exports = class TasksKanbanPlugin extends Plugin {
           cardLines.push(lines[index]);
         }
         if (cardLines.length < 2) continue;
+        // Une carte liée affiche la durée calculée de sa liste : trier sur cette valeur.
+        const now = Date.now();
+        const sortValues = new Map();
+        for (const line of cardLines) {
+          const card = parseCardLine(line);
+          let value = card?.durationMs;
+          if (card) {
+            const identity = this.getCardIdentity(path, card);
+            if (identity.sublistPath) {
+              const aggregate = this.calculateBoardAggregate(identity.sublistPath, now);
+              if (aggregate) value = aggregate.signedDifferenceMs;
+            }
+          }
+          sortValues.set(line, value);
+        }
         cardLines.sort((a, b) => {
-          const left = parseCardLine(a)?.durationMs;
-          const right = parseCardLine(b)?.durationMs;
+          const left = sortValues.get(a);
+          const right = sortValues.get(b);
           const leftValue = left === null || left === undefined ? Number.POSITIVE_INFINITY : left;
           const rightValue = right === null || right === undefined ? Number.POSITIVE_INFINITY : right;
           const comparison = leftValue - rightValue;
