@@ -729,3 +729,14 @@
   gap: 8px;
   margin-top: 12px;
 }
+
+/* Carte reportée : heure de retour. Sur toute la largeur, sinon la case à cocher se décale. */
+.tasks-kanban-card-due,
+.tasks-kanban-card-snooze {
+  grid-column: 1 / -1;
+}
+.tasks-kanban-card-snooze {
+  color: var(--text-accent);
+  font-size: 0.8em;
+  margin-top: 2px;
+}

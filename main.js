@@ -3,6 +3,7 @@ const {
   Menu,
   Modal,
   Notice,
+  Platform,
   Plugin,
   TFile,
   WorkspaceLeaf,
@@ -25,6 +26,10 @@ const CARD_PATTERN = /^(\s*)-\s+\[([^\]])\]\s+(.*)$/;
 const DURATION_PATTERN = /\s*(?:—|–|-)\s*(\d{1,3}):([0-5]\d)(?::([0-5]\d))?\s*$/;
 const DUE_DATE_PATTERN = /\s*📅\s*(\d{2})-(\d{2})(?=\s|$)/;
 const DUE_DELAY_PATTERN = /\s*⏳\s*\+(\d{1,3})(?=\s|$)/;
+// Report : heure de retour dans « À faire », écrite dans la ligne pour suivre la synchro.
+const SNOOZE_PATTERN = /\s*⏰\s*(\d{4})-(\d{2})-(\d{2})\s+([01]\d|2[0-3]):([0-5]\d)(?=\s|$)/;
+const SNOOZE_LANE = "plus tard";
+const SNOOZE_RETURN_LANE = "a faire";
 const WIKI_LINK_PATTERN = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g;
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -84,8 +89,32 @@ function buildCardLine(parsed, dueToken, delayToken) {
   const parts = [parsed.title];
   if (dueToken) parts.push(dueToken);
   if (delayToken) parts.push(delayToken);
+  if (parsed.snoozeToken) parts.push(parsed.snoozeToken);
   if (parsed.durationToken) parts.push(parsed.durationToken);
   return `${parsed.prefix}${parts.join(" ")}`;
+}
+
+function formatSnoozeToken(timestamp) {
+  const date = new Date(timestamp);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `⏰ ${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function formatSnoozeTime(timestamp) {
+  const date = new Date(timestamp);
+  const clock = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  const tomorrow = new Date();
+  if (date.toDateString() === tomorrow.toDateString()) return clock;
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  if (date.toDateString() === tomorrow.toDateString()) return `demain ${clock}`;
+  return `${formatDueDayMonth(date)} ${clock}`;
+}
+
+// Un report n'a de sens que dans « Plus tard » : ailleurs, la carte a été reprise à la main.
+function dropSnoozeOutsideLater(line, laneTitle) {
+  const parsed = parseCardLine(line);
+  if (!parsed?.snoozeToken || canonical(laneTitle) === SNOOZE_LANE) return line;
+  return buildCardLine({ ...parsed, snoozeToken: "" }, parsed.dueToken, parsed.delayToken);
 }
 
 function formatDueDayMonthInput(value) {
@@ -108,9 +137,14 @@ function parseCardLine(line, lineIndex = -1) {
   const rawTitle = duration ? body.slice(0, duration.match.index).trim() : body.trim();
   const dueMatch = rawTitle.match(DUE_DATE_PATTERN);
   const delayMatch = rawTitle.match(DUE_DELAY_PATTERN);
+  const snoozeMatch = rawTitle.match(SNOOZE_PATTERN);
+  const snoozeUntil = snoozeMatch
+    ? new Date(+snoozeMatch[1], snoozeMatch[2] - 1, +snoozeMatch[3], +snoozeMatch[4], +snoozeMatch[5]).getTime()
+    : null;
   const title = rawTitle
     .replace(DUE_DATE_PATTERN, "")
     .replace(DUE_DELAY_PATTERN, "")
+    .replace(SNOOZE_PATTERN, "")
     .trim();
   const dueDate = dueMatch ? parseDueDate(`${dueMatch[1]}-${dueMatch[2]}`) : null;
   return {
@@ -125,11 +159,20 @@ function parseCardLine(line, lineIndex = -1) {
     dueToken: dueMatch ? `📅 ${dueMatch[1]}-${dueMatch[2]}` : "",
     delayDays: delayMatch ? Number(delayMatch[1]) : null,
     delayToken: delayMatch ? `⏳ +${Number(delayMatch[1])}` : "",
+    snoozeUntil,
+    snoozeToken: snoozeUntil === null ? "" : formatSnoozeToken(snoozeUntil),
     durationMs: duration?.milliseconds ?? null,
     durationToken: duration?.match[0]?.trim() || "",
     stableTitle: canonical(title.replace(WIKI_LINK_PATTERN, "$2")),
     stableText: timerStableText(title),
   };
+}
+
+// Colonnes côte à côte : moitié gauche = avant. Empilées par l'hôte : moitié haute = avant.
+function isBeforeLane(event, bounds, board) {
+  return board.dataset.stacked
+    ? event.clientY < bounds.top + bounds.height / 2
+    : event.clientX < bounds.left + bounds.width / 2;
 }
 
 class TaskKanbanView extends ItemView {
@@ -576,7 +619,7 @@ class TaskKanbanView extends ItemView {
       event.preventDefault();
       if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
       const bounds = lane.getBoundingClientRect();
-      const before = event.clientX < bounds.left + bounds.width / 2;
+      const before = isBeforeLane(event, bounds, board);
       lane.classList.toggle("is-lane-drop-before", before);
       lane.classList.toggle("is-lane-drop-after", !before);
     });
@@ -591,7 +634,7 @@ class TaskKanbanView extends ItemView {
       this.clearLaneDropIndicators();
       if (!drag || drag.element === lane) return;
       const bounds = lane.getBoundingClientRect();
-      const before = event.clientX < bounds.left + bounds.width / 2;
+      const before = isBeforeLane(event, bounds, board);
       void this.plugin.moveLaneToPosition(this.filePath, drag.section, section, before);
     });
 
@@ -669,6 +712,13 @@ class TaskKanbanView extends ItemView {
         text: `📅 ${card.dueDate.token}`,
       });
     }
+    if (card.snoozeUntil !== null) {
+      cardElement.createDiv({
+        cls: "tasks-kanban-card-snooze",
+        text: `⏰ retour ${formatSnoozeTime(card.snoozeUntil)}`,
+        attr: { title: "Reportée : reviendra d’elle-même dans « À faire »" },
+      });
+    }
     body.addEventListener("click", (event) => {
       if (event.defaultPrevented || event.target?.closest?.("a")) return;
       event.stopPropagation();
@@ -694,8 +744,48 @@ class TaskKanbanView extends ItemView {
       },
     });
     setIcon(menuButton, "ellipsis");
+    const snooze = (until) => void this.plugin.snoozeCard(this.filePath, card, identity, until);
+    const showSnoozeMenu = (event) => {
+      const menu = new Menu();
+      for (const [title, minutes] of [["15 min", 15], ["30 min", 30], ["1 h", 60], ["2 h", 120], ["3 h", 180], ["4 h", 240]]) {
+        menu.addItem((item) =>
+          item.setTitle(title).setIcon("alarm-clock").onClick(() => snooze(Date.now() + minutes * MINUTE))
+        );
+      }
+      menu.addSeparator();
+      menu.addItem((item) =>
+        item
+          .setTitle("Autre durée ou heure précise…")
+          .setIcon("pencil")
+          .onClick(() => new SnoozeModal(this.app, this.plugin, card, snooze).open())
+      );
+      menu.showAtMouseEvent(event);
+    };
     const showCardMenu = (event) => {
       const menu = new Menu();
+      if (!card.checked && this.plugin.canSnooze(this.sections)) {
+        menu.addItem((item) =>
+          item
+            .setTitle("Reporter de 1 h")
+            .setIcon("alarm-clock")
+            .onClick(() => snooze(Date.now() + 60 * MINUTE))
+        );
+        menu.addItem((item) =>
+          item
+            .setTitle("Reporter…")
+            .setIcon("alarm-clock")
+            .onClick(() => window.setTimeout(() => showSnoozeMenu(event), 0))
+        );
+        if (card.snoozeUntil !== null) {
+          menu.addItem((item) =>
+            item
+              .setTitle("Remettre dans « À faire » maintenant")
+              .setIcon("rotate-ccw")
+              .onClick(() => void this.plugin.returnSnoozedCards(this.filePath, card))
+          );
+        }
+        menu.addSeparator();
+      }
       menu.addItem((item) =>
         item
           .setTitle("Modifier le libellé")
@@ -1796,6 +1886,58 @@ class AddCardModal extends Modal {
   }
 }
 
+class SnoozeModal extends Modal {
+  constructor(app, plugin, card, onChoose) {
+    super(app);
+    this.plugin = plugin;
+    this.card = card;
+    this.onChoose = onChoose;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h3", { text: `Reporter « ${this.card.title.replace(WIKI_LINK_PATTERN, "$2")} »` });
+    contentEl.createEl("label", { text: "Pendant (H:MM)" });
+    const duration = contentEl.createEl("input", {
+      attr: { type: "text", inputmode: "numeric", placeholder: "1:30", "aria-label": "Durée du report" },
+    });
+    contentEl.createEl("label", { text: "ou jusqu’à" });
+    const clock = contentEl.createEl("input", { attr: { type: "time", "aria-label": "Heure de retour" } });
+    const submit = () => {
+      let until = null;
+      if (clock.value) {
+        const [hours, minutes] = clock.value.split(":").map(Number);
+        const date = new Date();
+        date.setHours(hours, minutes, 0, 0);
+        if (date.getTime() <= Date.now()) date.setDate(date.getDate() + 1);
+        until = date.getTime();
+      } else {
+        const milliseconds = this.plugin.parseDurationInput(duration.value);
+        if (milliseconds > 0) until = Date.now() + milliseconds;
+      }
+      if (until === null) {
+        new Notice("Indiquez une durée (par exemple 1:30) ou une heure de retour.");
+        return;
+      }
+      this.close();
+      this.onChoose(until);
+    };
+    for (const input of [duration, clock]) {
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") submit();
+      });
+    }
+    const actions = contentEl.createDiv({ cls: "tasks-kanban-due-actions" });
+    actions.createEl("button", { text: "Reporter", cls: "mod-cta" }).addEventListener("click", submit);
+    duration.focus();
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
 module.exports = class TasksKanbanPlugin extends Plugin {
   async onload() {
     const saved = (await this.loadData()) || {};
@@ -1924,6 +2066,8 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       }, 1000)
     );
 
+    this.startSnoozeWatch();
+
     void this.autoOpenActiveBoard();
   }
 
@@ -1932,6 +2076,196 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     if (this.saveQueued) window.clearTimeout(this.saveQueued);
     this.views.clear();
     void this.saveData(this.data);
+  }
+
+  // --- cartes reportées -------------------------------------------------------
+  // L'heure de retour est dans la note. Plusieurs appareils peuvent la voir : le
+  // PC agit d'abord, l'onglet de lastseen.tools puis le téléphone ensuite, pour
+  // ne pas déplacer deux fois la même carte avant que la synchro soit passée.
+  startSnoozeWatch() {
+    this.snoozeIndex = new Map();
+    this.snoozeBusy = false;
+    const mobile = Boolean(Platform?.isMobile);
+    this.snoozeDelayMs = mobile ? 90 * SECOND : this.app.isLastseenTools ? 8 * SECOND : 0;
+    const settleMs = mobile ? 45 * SECOND : 20 * SECOND;
+    this.snoozeReadyAt = Date.now() + settleMs;
+    this.snoozeLastTick = Date.now();
+    const index = async (file) => {
+      if (!(file instanceof TFile) || file.extension !== "md") return;
+      try {
+        this.indexSnoozes(file.path, await this.readFile(file));
+      } catch (_error) {
+        this.snoozeIndex.delete(file.path);
+      }
+    };
+    this.app.workspace.onLayoutReady(() => {
+      for (const file of this.app.vault.getMarkdownFiles()) void index(file);
+      this.registerEvent(this.app.vault.on("create", (file) => void index(file)));
+    });
+    this.registerEvent(this.app.vault.on("modify", (file) => void index(file)));
+    this.registerEvent(
+      this.app.vault.on("rename", (file, oldPath) => {
+        this.snoozeIndex.delete(oldPath);
+        void index(file);
+      })
+    );
+    this.registerInterval(
+      window.setInterval(() => {
+        const now = Date.now();
+        // Réveil après une veille : laisser d'abord la synchro rapporter les changements.
+        if (now - this.snoozeLastTick > 3 * MINUTE) this.snoozeReadyAt = now + settleMs;
+        this.snoozeLastTick = now;
+        if (now >= this.snoozeReadyAt) void this.checkSnoozes(now);
+      }, 5 * SECOND)
+    );
+  }
+
+  indexSnoozes(path, content) {
+    let earliest = Infinity;
+    if (SNOOZE_PATTERN.test(content)) {
+      for (const section of this.parseBoard(content)) {
+        for (const card of section.cards) {
+          if (card.snoozeUntil !== null) earliest = Math.min(earliest, card.snoozeUntil);
+        }
+      }
+    }
+    if (Number.isFinite(earliest)) this.snoozeIndex.set(path, earliest);
+    else this.snoozeIndex.delete(path);
+  }
+
+  async checkSnoozes(now = Date.now()) {
+    if (this.snoozeBusy) return;
+    this.snoozeBusy = true;
+    try {
+      for (const [path, until] of [...this.snoozeIndex]) {
+        if (until + this.snoozeDelayMs <= now) await this.returnSnoozedCards(path);
+      }
+    } catch (error) {
+      console.error("Tâches Kanban: retour d'une carte reportée impossible", error);
+    } finally {
+      this.snoozeBusy = false;
+    }
+  }
+
+  findLane(sections, name) {
+    return sections.find((section) => canonical(section.title) === name) || null;
+  }
+
+  canSnooze(sections) {
+    return Boolean(this.findLane(sections, SNOOZE_LANE) && this.findLane(sections, SNOOZE_RETURN_LANE));
+  }
+
+  // Place une ligne dans une colonne en respectant son tri : celui du tableau,
+  // sinon celui que la colonne montre déjà ; sans tri, en fin de colonne.
+  insertLineInLane(lines, path, laneName, line) {
+    const section = this.findLane(this.parseBoard(lines.join("\n")), laneName);
+    if (!section) return false;
+    const now = Date.now();
+    const values = section.cards.map((card) => this.cardSortValue(path, card, now));
+    let order = this.data.sortOrders[path];
+    if (!order && values.some((value) => value !== values[0])) {
+      if (values.every((value, index) => index === 0 || value >= values[index - 1])) order = "asc";
+      else if (values.every((value, index) => index === 0 || value <= values[index - 1])) order = "desc";
+    }
+    let insertAt = section.end;
+    while (insertAt > section.start + 1 && lines[insertAt - 1].trim() === "") insertAt -= 1;
+    if (order) {
+      const value = this.cardSortValue(path, parseCardLine(line), now);
+      const next = values.findIndex((other) => (order === "desc" ? other < value : other > value));
+      if (next >= 0) insertAt = section.cards[next].lineIndex;
+    }
+    lines.splice(insertAt, 0, line);
+    return true;
+  }
+
+  async snoozeCard(path, card, identity, until) {
+    const file = this.getMarkdownFile(path);
+    if (!file || !card || !Number.isFinite(until)) return;
+    // Une tâche reportée ne doit pas continuer à décompter.
+    const timer = this.data.timers[identity?.key];
+    if (timer?.running && !identity.sublistPath) {
+      await this.pauseTimerRef({ ...identity, boardPath: path, timer });
+    }
+    const token = formatSnoozeToken(Math.ceil(until / MINUTE) * MINUTE);
+    let changed = false;
+    const result = await this.processFile(file, (content) => {
+      changed = false;
+      const lines = content.split(/\r?\n/);
+      const sections = this.parseBoard(content);
+      if (!this.canSnooze(sections)) return content;
+      const index = lines[card.lineIndex] === card.rawLine
+        ? card.lineIndex
+        : this.parseBoardTasks(content, path).find((task) => task.key === identity?.key)?.lineIndex ?? -1;
+      const parsed = parseCardLine(lines[index], index);
+      if (!parsed) return content;
+      const line = buildCardLine({ ...parsed, snoozeToken: token }, parsed.dueToken, parsed.delayToken);
+      const later = this.findLane(sections, SNOOZE_LANE);
+      if (index > later.start && index < later.end) {
+        lines[index] = line;
+      } else {
+        lines.splice(index, 1);
+        if (!this.insertLineInLane(lines, path, SNOOZE_LANE, line)) return content;
+      }
+      changed = true;
+      return lines.join(content.includes("\r\n") ? "\r\n" : "\n");
+    });
+    if (!changed) {
+      new Notice("La carte n’est plus disponible.");
+      return;
+    }
+    this.indexSnoozes(path, result);
+    this.boardTasks.delete(path);
+    this.refreshViews(path);
+    new Notice(`Reportée : retour dans « À faire » ${formatSnoozeTime(Math.ceil(until / MINUTE) * MINUTE)}.`);
+  }
+
+  // Sans onlyCard : toutes les cartes dont l'heure est passée. Avec : celle-là, tout de suite.
+  async returnSnoozedCards(path, onlyCard = null) {
+    const file = this.getMarkdownFile(path);
+    if (!file) {
+      this.snoozeIndex.delete(path);
+      return;
+    }
+    const now = Date.now();
+    let returned = [];
+    const result = await this.processFile(file, (content) => {
+      returned = [];
+      const lines = content.split(/\r?\n/);
+      const only = onlyCard ? this.locateCardLine(content, onlyCard) : -1;
+      if (onlyCard && only < 0) return content;
+      let touched = false;
+      for (;;) {
+        const sections = this.parseBoard(lines.join("\n"));
+        let due = null;
+        let lane = null;
+        for (const section of sections) {
+          due = section.cards.find((card) =>
+            card.snoozeUntil !== null && (onlyCard ? card.lineIndex === only : card.snoozeUntil <= now)
+          );
+          if (due) {
+            lane = section;
+            break;
+          }
+        }
+        if (!due) break;
+        touched = true;
+        const line = buildCardLine({ ...due, snoozeToken: "" }, due.dueToken, due.delayToken);
+        // Cochée ou déjà sortie de « Plus tard » entre-temps : elle reste où elle est.
+        if (due.checked || canonical(lane.title) !== SNOOZE_LANE || !this.canSnooze(sections)) {
+          lines[due.lineIndex] = line;
+        } else {
+          lines.splice(due.lineIndex, 1);
+          this.insertLineInLane(lines, path, SNOOZE_RETURN_LANE, line);
+          returned.push(due.title.replace(WIKI_LINK_PATTERN, "$2"));
+        }
+        if (onlyCard) break;
+      }
+      return touched ? lines.join(content.includes("\r\n") ? "\r\n" : "\n") : content;
+    });
+    this.indexSnoozes(path, result);
+    this.boardTasks.delete(path);
+    this.refreshViews(path);
+    for (const title of returned) new Notice(`⏰ « ${title} » est de retour dans « À faire ».`, 10000);
   }
 
   beginCardDrag(details) {
@@ -3071,6 +3405,19 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     return next;
   }
 
+  // Durée affichée par la carte : celle de sa liste si elle est liée ; sans durée, l'infini.
+  cardSortValue(path, card, now = Date.now()) {
+    let value = card?.durationMs;
+    if (card) {
+      const identity = this.getCardIdentity(path, card);
+      if (identity.sublistPath) {
+        const aggregate = this.calculateBoardAggregate(identity.sublistPath, now);
+        if (aggregate) value = aggregate.signedDifferenceMs;
+      }
+    }
+    return value === null || value === undefined ? Number.POSITIVE_INFINITY : value;
+  }
+
   // Sans onlySectionKey : tout le tableau. Avec : cette colonne seulement.
   async sortBoard(path, order, onlySectionKey = null) {
     const file = this.getMarkdownFile(path);
@@ -3095,23 +3442,12 @@ module.exports = class TasksKanbanPlugin extends Plugin {
         const now = Date.now();
         const sortValues = new Map();
         for (const line of cardLines) {
-          const card = parseCardLine(line);
-          let value = card?.durationMs;
-          if (card) {
-            const identity = this.getCardIdentity(path, card);
-            if (identity.sublistPath) {
-              const aggregate = this.calculateBoardAggregate(identity.sublistPath, now);
-              if (aggregate) value = aggregate.signedDifferenceMs;
-            }
-          }
-          sortValues.set(line, value);
+          sortValues.set(line, this.cardSortValue(path, parseCardLine(line), now));
         }
         cardLines.sort((a, b) => {
-          const left = sortValues.get(a);
-          const right = sortValues.get(b);
-          const leftValue = left === null || left === undefined ? Number.POSITIVE_INFINITY : left;
-          const rightValue = right === null || right === undefined ? Number.POSITIVE_INFINITY : right;
-          const comparison = leftValue - rightValue;
+          const leftValue = sortValues.get(a);
+          const rightValue = sortValues.get(b);
+          const comparison = leftValue === rightValue ? 0 : leftValue - rightValue;
           return order === "desc" ? -comparison : comparison;
         });
         indexes.forEach((lineIndex, cardIndex) => {
@@ -3171,6 +3507,7 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       const labelOnly = cleanTitle
         .replace(DUE_DATE_PATTERN, "")
         .replace(DUE_DELAY_PATTERN, "")
+        .replace(SNOOZE_PATTERN, "")
         .trim();
       const nextLine = buildCardLine(
         { ...parsed, title: labelOnly },
@@ -3192,7 +3529,8 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     return true;
   }
 
-  applyDoneDateRule(rawLine, fromLane, toLane) {
+  applyDoneDateRule(originalLine, fromLane, toLane) {
+    const rawLine = dropSnoozeOutsideLater(originalLine, toLane);
     const parsed = parseCardLine(rawLine);
     if (!parsed) return rawLine;
     const toDone = this.isDoneLane(toLane);
@@ -3911,7 +4249,7 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       moved = source.cards.length;
       if (first >= last) return content;
 
-      const block = lines.slice(first, last);
+      const block = lines.slice(first, last).map((line) => dropSnoozeOutsideLater(line, target.title));
       let insertAt = target.end;
       while (insertAt > target.start + 1 && isBlank(lines[insertAt - 1])) insertAt -= 1;
       const inserted = insertAt === target.start + 1 ? ["", ...block] : block;
