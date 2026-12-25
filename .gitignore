@@ -1,3 +1,7 @@
+# Fichiers de déploiement local, dont les notes personnelles du coffre.
+install/
+
+# Données et sauvegardes locales du plugin.
 data.json
 data*.json
 *.bak
