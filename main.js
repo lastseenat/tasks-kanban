@@ -360,8 +360,32 @@ class TaskKanbanView extends ItemView {
         menu.showAtMouseEvent(event);
       });
       if (this.plugin.isNoDurationBoard(renderPath)) {
+        const checkedKeys = this.getCurrentCheckedKeys();
+        const profiles = this.plugin.getCheckProfiles(renderPath);
+        const activeProfile = profiles.find((profile) =>
+          this.plugin.isCheckProfileActive(profile, checkedKeys)
+        );
+        const profilesButton = boardActions.createEl("button", {
+          cls: `tasks-kanban-board-profiles clickable-icon${activeProfile ? " has-active-profile" : ""}`,
+          attr: {
+            type: "button",
+            "aria-label": activeProfile
+              ? `Profil actif : ${activeProfile.name}`
+              : "Gérer et appliquer les profils de cases",
+            title: activeProfile
+              ? `Profil actif : ${activeProfile.name}`
+              : "Appliquer ou enregistrer un profil de cases",
+          },
+        });
+        setIcon(profilesButton, "list-checks");
+        profilesButton.appendText(activeProfile ? `Profil : ${activeProfile.name}` : "Profils");
+        profilesButton.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.openProfilesMenu(event, renderPath, checkedKeys);
+        });
+
         const uncheckAll = boardActions.createEl("button", {
-          cls: "tasks-kanban-icon-button clickable-icon",
+          cls: "tasks-kanban-board-uncheck clickable-icon",
           attr: {
             type: "button",
             "aria-label": "Décocher toutes les cases",
@@ -369,6 +393,7 @@ class TaskKanbanView extends ItemView {
           },
         });
         setIcon(uncheckAll, "list-restart");
+        uncheckAll.appendText("Tout décocher");
         uncheckAll.addEventListener("click", (event) => {
           event.stopPropagation();
           void this.plugin.uncheckAllCards(renderPath);
@@ -1147,6 +1172,12 @@ class TaskKanbanView extends ItemView {
       attr: { role: "status" },
     });
 
+    const remainingItem = bar.createDiv({ cls: "tasks-kanban-sleep-item" });
+    remainingItem.createEl("span", { text: "Temps restant" });
+    const remainingValue = remainingItem.createEl("strong", {
+      cls: "tasks-kanban-sleep-time tasks-kanban-sleep-remaining",
+    });
+
     const durationItem = bar.createDiv({ cls: "tasks-kanban-sleep-item" });
     durationItem.createEl("span", { text: "Sommeil prévu" });
     const durationInput = durationItem.createEl("input", {
@@ -1196,6 +1227,7 @@ class TaskKanbanView extends ItemView {
     this.sleepControls = {
       bar,
       currentValue,
+      remainingValue,
       durationInput,
       wakeInput,
       bedtimeValue,
@@ -1289,8 +1321,13 @@ class TaskKanbanView extends ItemView {
     }
     if (!controls.editingWake) controls.wakeInput.value = settings.wakeTime;
     controls.bedtimeValue.setText(this.plugin.formatClock(bedtime));
+    const remainingBeforeBedMs = bedtime.getTime() - now.getTime();
+    const remainingSign = remainingBeforeBedMs < 0 ? "-" : "";
+    const remainingMinutes = Math.ceil(Math.abs(remainingBeforeBedMs) / MINUTE);
+    controls.remainingValue.setText(`${remainingSign}${this.plugin.formatSleepDuration(remainingMinutes)}`);
     controls.todoFinishValue.setText(this.plugin.formatClock(todoFinish));
     controls.allFinishValue.setText(this.plugin.formatClock(allFinish));
+    this.setSleepStatus(controls.remainingValue, status);
     this.setSleepStatus(controls.bedtimeValue, status);
     this.setSleepStatus(controls.todoFinishValue, todoFinish <= bedtime ? "safe" : "danger");
     this.setSleepStatus(controls.allFinishValue, status);
@@ -1435,6 +1472,94 @@ class TaskKanbanView extends ItemView {
     }
     await this.plugin.saveStore();
     await this.render();
+  }
+
+  getCurrentCheckedKeys() {
+    const keys = new Set();
+    for (const section of this.sections) {
+      for (const card of section.cards) {
+        if (!card.checked) continue;
+        const identity = this.identities.get(card.lineIndex);
+        if (identity) keys.add(this.plugin.getCheckProfileCardKey(identity));
+      }
+    }
+    return keys;
+  }
+
+  openProfilesMenu(event, renderPath, checkedKeys) {
+    const profiles = [...this.plugin.getCheckProfiles(renderPath)]
+      .sort((a, b) => a.name.localeCompare(b.name, "fr"));
+    const menu = new Menu();
+    const menuAnchor = (event?.clientX || event?.clientY)
+      ? event
+      : (() => {
+          const r = event?.currentTarget?.getBoundingClientRect?.();
+          return r ? { clientX: r.left, clientY: r.bottom + 4 } : event;
+        })();
+
+    if (profiles.length > 0) {
+      for (const profile of profiles) {
+        menu.addItem((item) =>
+          item
+            .setTitle(`${profile.name} (${profile.items.length})`)
+            .setIcon("bookmark")
+            .setChecked(this.plugin.isCheckProfileActive(profile, checkedKeys))
+            .onClick(() => void this.plugin.applyCheckProfile(renderPath, profile))
+        );
+      }
+      menu.addSeparator();
+    }
+
+    menu.addItem((item) =>
+      item
+        .setTitle("Enregistrer les cases cochées…")
+        .setIcon("plus")
+        .onClick(() => {
+          new SaveProfileModal(this.app, this.plugin, {
+            path: renderPath,
+            checkedCount: checkedKeys.size,
+          }).open();
+        })
+    );
+
+    if (profiles.length > 0) {
+      const openSubmenu = (clickEvent, buildItem) => {
+        const sub = new Menu();
+        for (const profile of profiles) sub.addItem((subItem) => buildItem(subItem, profile));
+        const anchor = (clickEvent?.clientX || clickEvent?.clientY) ? clickEvent : menuAnchor;
+        window.setTimeout(() => sub.showAtMouseEvent(anchor), 0);
+      };
+      menu.addItem((item) =>
+        item
+          .setTitle("Mettre à jour un profil…")
+          .setIcon("refresh-cw")
+          .onClick((clickEvent) => {
+            openSubmenu(clickEvent, (subItem, profile) =>
+              subItem
+                .setTitle(profile.name)
+                .setIcon("bookmark")
+                .onClick(() => void this.plugin.saveCheckProfile(renderPath, profile.name))
+            );
+          })
+      );
+      menu.addItem((item) =>
+        item
+          .setTitle("Supprimer un profil…")
+          .setIcon("trash-2")
+          .setWarning(true)
+          .onClick((clickEvent) => {
+            openSubmenu(clickEvent, (subItem, profile) =>
+              subItem
+                .setTitle(profile.name)
+                .setIcon("trash-2")
+                .setWarning(true)
+                .onClick(() => void this.plugin.deleteCheckProfile(renderPath, profile.name))
+            );
+          })
+      );
+    }
+
+    menu.showAtMouseEvent(menuAnchor);
   }
 
   async openAddCard() {
@@ -1738,6 +1863,72 @@ class AddLaneModal extends Modal {
   }
 }
 
+class SaveProfileModal extends Modal {
+  constructor(app, plugin, details) {
+    super(app);
+    this.plugin = plugin;
+    this.details = details;
+    this.nameInput = null;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const { path, checkedCount } = this.details;
+    const existing = this.plugin.getCheckProfiles(path);
+    this.titleEl.setText("Enregistrer un profil");
+    contentEl.empty();
+    contentEl.createEl("p", {
+      text: checkedCount > 0
+        ? `${checkedCount} case${checkedCount > 1 ? "s" : ""} actuellement cochée${checkedCount > 1 ? "s" : ""} dans cette liste.`
+        : "Aucune case n’est cochée actuellement : ce profil décochera tout.",
+    });
+    const label = contentEl.createEl("label", { text: "Nom du profil" });
+    this.nameInput = contentEl.createEl("input", {
+      attr: {
+        type: "text",
+        list: "tasks-kanban-profile-names",
+        placeholder: "Ex. Week-end, Camping, Soirée…",
+        autocomplete: "off",
+      },
+    });
+    this.nameInput.id = "tasks-kanban-profile-name";
+    label.setAttribute("for", this.nameInput.id);
+    const datalist = contentEl.createEl("datalist", {
+      attr: { id: "tasks-kanban-profile-names" },
+    });
+    for (const profile of existing) {
+      datalist.createEl("option", { value: profile.name });
+    }
+    contentEl.createEl("p", {
+      text: "Si un profil porte déjà ce nom, il sera mis à jour avec les cases cochées actuelles.",
+      cls: "tasks-kanban-modal-help",
+    });
+    const actions = contentEl.createDiv({ cls: "tasks-kanban-confirm-actions" });
+    const cancel = actions.createEl("button", { text: "Annuler" });
+    const save = actions.createEl("button", { text: "Enregistrer", cls: "mod-cta" });
+    cancel.addEventListener("click", () => this.close());
+    save.addEventListener("click", () => void this.confirm());
+    this.nameInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      void this.confirm();
+    });
+    this.nameInput.focus();
+  }
+
+  async confirm() {
+    const saved = await this.plugin.saveCheckProfile(
+      this.details.path,
+      this.nameInput?.value || ""
+    );
+    if (saved) this.close();
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
 class MoveBoardModal extends Modal {
   constructor(app, plugin, details) {
     super(app);
@@ -1951,6 +2142,7 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       version: 2,
       hiddenLanes: saved.hiddenLanes && typeof saved.hiddenLanes === "object" ? saved.hiddenLanes : {},
       sortOrders: saved.sortOrders && typeof saved.sortOrders === "object" ? saved.sortOrders : {},
+      checkProfiles: this.normalizeCheckProfiles(saved.checkProfiles),
       sleepSettings: {
         durationMinutes: Number.isFinite(savedSleepDuration)
           ? Math.min(24 * 60, Math.max(0, Math.round(savedSleepDuration)))
@@ -2020,6 +2212,17 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "uncheck-all-cards",
+      name: "Tout décocher (décocher toutes les cases)",
+      checkCallback: (checking) => {
+        const path = this.getActiveNoDurationBoardPath();
+        if (!path) return false;
+        if (!checking) void this.uncheckAllCards(path);
+        return true;
+      },
+    });
+
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
         if (!(file instanceof TFile) || file.extension !== "md") return;
@@ -2045,6 +2248,9 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
+        if (this.migrateCheckProfilesPath(oldPath, file.path)) {
+          this.queueSave(true);
+        }
         for (const view of this.views) {
           if (view.filePath === oldPath) {
             view.filePath = file.path;
@@ -2649,6 +2855,15 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     const result = marker === true || String(marker || "").toLowerCase() === "true";
     this.sublistMarkers.set(path, result);
     return result;
+  }
+
+  getActiveNoDurationBoardPath() {
+    const activeView = this.app.workspace.getActiveViewOfType?.(TaskKanbanView) ||
+      (this.app.workspace.activeLeaf?.view instanceof TaskKanbanView
+        ? this.app.workspace.activeLeaf.view
+        : null);
+    const path = activeView?.filePath || this.app.workspace.getActiveFile()?.path || "";
+    return this.isNoDurationBoard(path) ? path : "";
   }
 
   isNoDurationBoard(path) {
@@ -3655,11 +3870,148 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     if (hasTimer || hasForcedStart) this.queueSave();
   }
 
+  normalizeCheckProfiles(raw) {
+    const out = {};
+    if (!raw || typeof raw !== "object") return out;
+    for (const [boardPath, list] of Object.entries(raw)) {
+      if (!boardPath || !Array.isArray(list)) continue;
+      const entries = [];
+      const seen = new Set();
+      for (const entry of list) {
+        const name = String(entry?.name || "").replace(/[\r\n]+/g, " ").trim();
+        const key = canonical(name);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const items = Array.isArray(entry?.items)
+          ? Array.from(new Set(entry.items.filter((item) => typeof item === "string" && item)))
+          : [];
+        entries.push({ name, items });
+      }
+      if (entries.length > 0) out[boardPath] = entries;
+    }
+    return out;
+  }
+
+  migrateCheckProfilesPath(oldPath, newPath) {
+    if (!oldPath || !newPath || oldPath === newPath) return false;
+    const existing = this.data.checkProfiles?.[oldPath];
+    if (!Array.isArray(existing) || existing.length === 0) return false;
+    if (!this.data.checkProfiles[newPath]) {
+      this.data.checkProfiles[newPath] = existing;
+    }
+    delete this.data.checkProfiles[oldPath];
+    return true;
+  }
+
+  getCheckProfileCardKey(task) {
+    return `${task.stableText}::${Number(task.occurrence) || 1}`;
+  }
+
+  getCheckProfiles(path) {
+    const list = this.data.checkProfiles?.[path];
+    return Array.isArray(list) ? list : [];
+  }
+
+  isCheckProfileActive(profile, checkedKeys) {
+    const items = Array.isArray(profile?.items) ? profile.items : [];
+    if (items.length !== checkedKeys.size) return false;
+    return items.every((item) => checkedKeys.has(item));
+  }
+
+  async getCheckedCardKeys(path) {
+    const file = this.getMarkdownFile(path);
+    if (!file) return [];
+    const content = await this.readFile(file);
+    return this.parseBoardTasks(content, path)
+      .filter((task) => task.checked)
+      .map((task) => this.getCheckProfileCardKey(task));
+  }
+
+  async saveCheckProfile(path, rawName) {
+    const name = String(rawName || "").replace(/[\r\n]+/g, " ").trim();
+    if (!name) {
+      new Notice("Indiquez un nom de profil.");
+      return false;
+    }
+    const items = Array.from(new Set(await this.getCheckedCardKeys(path)));
+    if (!this.data.checkProfiles || typeof this.data.checkProfiles !== "object") {
+      this.data.checkProfiles = {};
+    }
+    const list = Array.isArray(this.data.checkProfiles[path])
+      ? [...this.data.checkProfiles[path]]
+      : [];
+    const index = list.findIndex((entry) => canonical(entry.name) === canonical(name));
+    const updated = index >= 0;
+    const record = { name, items };
+    if (updated) list[index] = record;
+    else list.push(record);
+    this.data.checkProfiles[path] = list;
+    await this.saveStore();
+    this.refreshViews(path);
+    new Notice(
+      `Profil « ${name} » ${updated ? "mis à jour" : "enregistré"} (${items.length} case${items.length > 1 ? "s" : ""}).`
+    );
+    return true;
+  }
+
+  async deleteCheckProfile(path, profileName) {
+    const list = this.data.checkProfiles?.[path];
+    if (!Array.isArray(list)) return false;
+    const next = list.filter((entry) => canonical(entry.name) !== canonical(profileName));
+    if (next.length === list.length) return false;
+    if (next.length > 0) this.data.checkProfiles[path] = next;
+    else delete this.data.checkProfiles[path];
+    await this.saveStore();
+    this.refreshViews(path);
+    new Notice(`Profil « ${profileName} » supprimé.`);
+    return true;
+  }
+
+  async applyCheckProfile(path, profile) {
+    const file = this.getMarkdownFile(path);
+    if (!file || !profile) return;
+    const wanted = new Set(Array.isArray(profile.items) ? profile.items : []);
+    let changedCount = 0;
+    let totalChecked = 0;
+    await this.processFile(file, (content) => {
+      changedCount = 0;
+      totalChecked = 0;
+      const lines = content.split(/\r?\n/);
+      const tasks = this.parseBoardTasks(content, path);
+      for (const task of tasks) {
+        const shouldCheck = wanted.has(this.getCheckProfileCardKey(task));
+        if (shouldCheck) totalChecked += 1;
+        if (shouldCheck === task.checked) continue;
+        const nextLine = lines[task.lineIndex].replace(
+          /^(\s*-\s+\[)[^\]](\]\s+)/,
+          `$1${shouldCheck ? "x" : " "}$2`
+        );
+        if (nextLine !== lines[task.lineIndex]) {
+          lines[task.lineIndex] = nextLine;
+          changedCount += 1;
+        }
+      }
+      if (!changedCount) return content;
+      return lines.join(content.includes("\r\n") ? "\r\n" : "\n");
+    });
+    if (changedCount) {
+      this.boardTasks.delete(path);
+      this.refreshViews(path);
+    }
+    const label = `${totalChecked} case${totalChecked > 1 ? "s" : ""} cochée${totalChecked > 1 ? "s" : ""}`;
+    new Notice(
+      changedCount
+        ? `Profil « ${profile.name} » appliqué (${label}).`
+        : `Profil « ${profile.name} » déjà actif (${label}).`
+    );
+  }
+
   async uncheckAllCards(path) {
     const file = this.getMarkdownFile(path);
     if (!file) return;
     let count = 0;
     await this.processFile(file, (content) => {
+      count = 0;
       const lines = content.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
         const next = lines[i].replace(/^(\s*-\s+\[)[^ \]](\]\s+)/, "$1 $2");
@@ -3671,7 +4023,10 @@ module.exports = class TasksKanbanPlugin extends Plugin {
       if (!count) return content;
       return lines.join(content.includes("\r\n") ? "\r\n" : "\n");
     });
-    if (count) this.refreshViews(path);
+    if (count) {
+      this.boardTasks.delete(path);
+      this.refreshViews(path);
+    }
     new Notice(count ? `${count} case${count > 1 ? "s" : ""} décochée${count > 1 ? "s" : ""}` : "Aucune case à décocher");
   }
 
@@ -4482,6 +4837,9 @@ module.exports = class TasksKanbanPlugin extends Plugin {
         delete this.data.forcedStarts[oldKey];
         storeChanged = true;
       }
+    }
+    if (this.migrateCheckProfilesPath(path, targetPath)) {
+      storeChanged = true;
     }
     if (storeChanged) this.queueSave(true);
     this.boardTasks.delete(path);
