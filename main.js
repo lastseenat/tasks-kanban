@@ -33,6 +33,7 @@ const SNOOZE_RETURN_LANE = "a faire";
 const WIKI_LINK_PATTERN = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g;
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
+const BEDTIME_STEP_MINUTES = 15;
 const DONE_LANES = new Set(["terminé", "terminées", "fait", "faits", "done", "archive"]);
 
 function canonical(value) {
@@ -1208,9 +1209,22 @@ class TaskKanbanView extends ItemView {
 
     const bedtimeItem = bar.createDiv({ cls: "tasks-kanban-sleep-item" });
     bedtimeItem.createEl("span", { text: "Coucher" });
-    const bedtimeValue = bedtimeItem.createEl("strong", {
+    const bedtimeStepper = bedtimeItem.createDiv({ cls: "tasks-kanban-sleep-stepper" });
+    const bedtimeValue = bedtimeStepper.createEl("strong", {
       cls: "tasks-kanban-sleep-time tasks-kanban-sleep-bedtime",
     });
+    const bedtimeArrows = bedtimeStepper.createDiv({ cls: "tasks-kanban-sleep-arrows" });
+    for (const [text, minutes, label] of [
+      ["▲", BEDTIME_STEP_MINUTES, "Se coucher 15 minutes plus tard"],
+      ["▼", -BEDTIME_STEP_MINUTES, "Se coucher 15 minutes plus tôt"],
+    ]) {
+      const arrow = bedtimeArrows.createEl("button", {
+        cls: "tasks-kanban-sleep-arrow",
+        text,
+        attr: { type: "button", "aria-label": label, title: label },
+      });
+      arrow.addEventListener("click", () => this.shiftBedtime(minutes));
+    }
 
     const todoFinishItem = bar.createDiv({ cls: "tasks-kanban-sleep-item" });
     todoFinishItem.createEl("span", { text: "À faire" });
@@ -1279,6 +1293,14 @@ class TaskKanbanView extends ItemView {
     this.updateSleepDisplay();
   }
 
+  // Le coucher se déduit du lever : le décaler change la durée de sommeil prévue.
+  shiftBedtime(minutes) {
+    const durationMinutes = this.plugin.getSleepSettings().durationMinutes - minutes;
+    if (durationMinutes < 0 || durationMinutes > 24 * 60) return;
+    this.plugin.updateSleepSettings({ durationMinutes });
+    this.updateSleepDisplay();
+  }
+
   commitSleepWake(input) {
     const wakeTime = this.plugin.parseWakeTime(input.value);
     if (!wakeTime) {
@@ -1327,7 +1349,7 @@ class TaskKanbanView extends ItemView {
     controls.remainingValue.setText(`${remainingSign}${this.plugin.formatSleepDuration(remainingMinutes)}`);
     controls.todoFinishValue.setText(this.plugin.formatClock(todoFinish));
     controls.allFinishValue.setText(this.plugin.formatClock(allFinish));
-    this.setSleepStatus(controls.remainingValue, status);
+    this.setSleepStatus(controls.remainingValue, "neutral");
     this.setSleepStatus(controls.bedtimeValue, status);
     this.setSleepStatus(controls.todoFinishValue, todoFinish <= bedtime ? "safe" : "danger");
     this.setSleepStatus(controls.allFinishValue, status);
@@ -3344,14 +3366,91 @@ module.exports = class TasksKanbanPlugin extends Plugin {
     }
   }
 
+  isTaskReadyForReset(task, now = Date.now()) {
+    // Relire la date : le cache peut avoir été constitué la veille.
+    const due = task.dueToken ? parseDueDate(task.dueToken.replace("📅", "").trim()) : null;
+    return due?.state !== "upcoming" && !(task.snoozeUntil > now);
+  }
+
+  async reopenLinkedTasks(boardPath, visited = new Set()) {
+    if (!boardPath || visited.has(boardPath) || this.isNoDurationBoard(boardPath)) return;
+    visited.add(boardPath);
+    const file = this.getMarkdownFile(boardPath);
+    if (!file) return;
+    let updated = "";
+    await this.processFile(file, (content) => {
+      const sections = this.parseBoard(content);
+      const target = sections.find((section) => canonical(section.title) === canonical(DEFAULT_LANE));
+      if (!target) throw new Error(`Colonne À faire absente : ${boardPath}`);
+      const originalTasks = this.parseBoardTasks(content, boardPath);
+      const lines = content.split(/\r?\n/);
+      const moved = [];
+      const movedIndices = [];
+      const removed = new Set();
+      const now = Date.now();
+      for (const section of sections) {
+        for (const card of section.cards) {
+          if (!this.isTaskReadyForReset(card, now)) continue;
+          const unchecked = card.rawLine.replace(/^(\s*-\s+\[)[^\]](\])/, "$1 $2");
+          const line = this.applyDoneDateRule(unchecked, section.title, target.title);
+          if (section.key === target.key) lines[card.lineIndex] = line;
+          else {
+            removed.add(card.lineIndex);
+            moved.push(line.trimStart());
+            movedIndices.push(card.lineIndex);
+          }
+        }
+      }
+      let insertAt = target.end;
+      while (insertAt > target.start + 1 && !lines[insertAt - 1].trim()) insertAt -= 1;
+      const result = [];
+      const originalIndices = [];
+      for (let index = 0; index <= lines.length; index += 1) {
+        if (index === insertAt) {
+          result.push(...moved);
+          originalIndices.push(...movedIndices);
+        }
+        if (index < lines.length && !removed.has(index)) {
+          result.push(lines[index]);
+          originalIndices.push(index);
+        }
+      }
+      updated = result.join(content.includes("\r\n") ? "\r\n" : "\n");
+      // Les doublons sont identifiés par leur occurrence : déplacer une carte
+      // peut changer cet ordre. Chaque minuteur doit suivre sa propre carte.
+      const before = new Map(originalTasks.map((task) => [task.lineIndex, task]));
+      const after = this.parseBoardTasks(updated, boardPath);
+      for (const store of [this.data.timers, this.data.forcedStarts]) {
+        if (!store) continue;
+        const snapshot = { ...store };
+        for (const task of after) {
+          const previous = before.get(originalIndices[task.lineIndex]);
+          if (!previous || previous.key === task.key) continue;
+          if (Object.prototype.hasOwnProperty.call(snapshot, previous.key)) store[task.key] = snapshot[previous.key];
+          else delete store[task.key];
+        }
+      }
+      return updated;
+    });
+    await this.ensureBoardTasks(boardPath, updated);
+    for (const task of this.boardTasks.get(boardPath) || []) {
+      if (task.sublistPath && this.isTaskReadyForReset(task)) {
+        await this.reopenLinkedTasks(task.sublistPath, visited);
+      }
+    }
+  }
+
   async resetTimer(control) {
     const identity = control?.details?.identity;
     if (!identity) return;
     if (identity.sublistPath) {
-      await this.ensureBoardTasks(identity.sublistPath);
+      const reopenedBoards = new Set();
+      await this.reopenLinkedTasks(identity.sublistPath, reopenedBoards);
       const aggregate = this.calculateBoardAggregate(identity.sublistPath, Date.now(), new Set(), true);
       if (!aggregate) return;
       for (const ref of aggregate.refs) {
+        const task = (this.boardTasks.get(ref.boardPath) || []).find((item) => item.key === ref.key);
+        if (!reopenedBoards.has(ref.boardPath) || !task || !this.isTaskReadyForReset(task) || task.completed || this.isDoneLane(task.laneTitle)) continue;
         const restored = Number(ref.timer.resetDurationMs) > 0
           ? Number(ref.timer.resetDurationMs)
           : Number(ref.durationMs) || 0;
@@ -3362,7 +3461,10 @@ module.exports = class TasksKanbanPlugin extends Plugin {
         ref.timer.resetDurationMs = restored;
         await this.writeRemainingTimeToTask(ref, restored);
       }
-      await this.syncParentCardDurations(identity.sublistPath);
+      for (const boardPath of [...reopenedBoards].reverse()) {
+        await this.syncParentCardDurations(boardPath);
+        this.refreshViews(boardPath);
+      }
     } else {
       const ref = this.makeTimerRef(control);
       const restored = Number(ref.timer.resetDurationMs) > 0

@@ -149,6 +149,40 @@
   color: var(--text-normal);
 }
 
+.tasks-kanban-sleep-stepper {
+  align-items: center;
+  display: inline-flex;
+  gap: 0.3rem;
+}
+
+.tasks-kanban-sleep-arrows {
+  display: inline-flex;
+  flex-direction: column;
+}
+
+.tasks-kanban-sleep-arrows .tasks-kanban-sleep-arrow {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: 3px;
+  box-shadow: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: flex;
+  font-size: 0.55rem;
+  height: 0.8rem;
+  justify-content: center;
+  line-height: 1;
+  min-height: 0;
+  padding: 0;
+  width: 1.3rem;
+}
+
+.tasks-kanban-sleep-arrows .tasks-kanban-sleep-arrow:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
 .tasks-kanban-forced-warning {
   color: #ff0000 !important;
   display: none;
